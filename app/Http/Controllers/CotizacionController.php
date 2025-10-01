@@ -6,7 +6,6 @@ use Illuminate\Http\Request;
 use Inertia\Inertia;
 use App\Models\Quote;
 use App\Models\Customer;
-use App\Models\Cotizacion;
 use App\Models\QuoteLine;
 
 use DB;
@@ -14,76 +13,97 @@ use DB;
 class CotizacionController extends Controller
 {
     // Listado de cotizaciones
+    // CotizacionController.php
     public function index()
     {
-        $cotizaciones = Quote::with(['customer'])->get();
-
+        $cotizaciones = Quote::with('customer')->get(); // con relaciones
         return Inertia::render('Cotizaciones/Index', [
-            'cotizaciones' => $cotizaciones
+                'user' => auth()->user(), // para el layout
+            'cotizaciones' => $cotizaciones->map(function ($q) {
+                return [
+                    'id' => $q->id,
+                    'folio' => $q->folio, // <-- Folio para mostrar en la tabla
+                    'cliente' => $q->customer->name ?? 'Sin cliente',
+                    'ruc' => $q->customer->identifier ?? null,
+                    'telefono' => $q->customer->phone,
+                    'estado' => $q->estado,
+                ];
+            }),
         ]);
     }
 
     // Crear cotización
     public function create()
     {
-        $customers = Customer::orderBy('name', 'asc')->get();
-        return Inertia::render('Cotizaciones/Create', compact('customers'));
+        $customers = Customer::all(['id','name']); 
+
+        return Inertia::render('Cotizaciones/Create', [
+            'user' => auth()->user(),
+            'customers' => $customers,
+        ]);
     }
 
     // Guardar cotización nueva
     public function store(Request $request)
     {
-        $request->validate([
-            'customer_id' => 'nullable|exists:customers,id',
-            'name' => 'nullable|string|max:255',
-            'type' => 'nullable|string',
-            'identifier' => 'nullable|string',
-            'email' => 'nullable|email',
-            'phone' => 'nullable|string',
-            'address' => 'nullable|string',
-            'items' => 'required|array|min:1',
-            'items.*.descripcion' => 'required|string',
-            'items.*.precio' => 'required|numeric',
-            'items.*.cantidad' => 'required|integer',
+        $validated = $request->validate([
+            'customer_id' => 'required|exists:customers,id',
+            'moneda' => 'required|string',
+            'impuesto_pct' => 'nullable|numeric',
+            'descuento_pct' => 'nullable|numeric',
+            'total' => 'nullable|numeric',
+            'lineas' => 'required|array|min:1',
+            'lineas.*.tipo' => 'required|string',
+            'lineas.*.descripcion' => 'required|string',
+            'lineas.*.cantidad' => 'required|numeric|min:1',
+            'lineas.*.precio_unit' => 'required|numeric|min:0',
         ]);
 
-        return DB::transaction(function () use ($request) {
-            $customer_id = $request->customer_id;
-            if (!$customer_id) {
-                $customer = Customer::create([
-                    'name' => $request->name,
-                    'type' => $request->type,
-                    'identifier' => $request->identifier,
-                    'email' => $request->email,
-                    'phone' => $request->phone,
-                    'address' => $request->address,
-                ]);
-                $customer_id = $customer->id;
-            }
+        $lastQuote = \App\Models\Quote::latest('id')->first();
+        $year = date('Y');
+        $nextNumber = $lastQuote && preg_match('/\d{4}$/', $lastQuote->folio)
+            ? ((int)substr($lastQuote->folio, -4) + 1)
+            : 1;
 
-            $lastQuote = Quote::latest('id')->first();
-            $nextId = $lastQuote ? $lastQuote->id + 1 : 1;
-            $folio = 'COT-' . date('Y') . '-' . str_pad($nextId, 4, '0', STR_PAD_LEFT);
+        $folio = 'COT-' . $year . '-' . str_pad($nextNumber, 4, '0', STR_PAD_LEFT);
 
-            $quote = Quote::create([
-                'customer_id' => $customer_id,
-                'folio' => $folio,
-                'estado' => 'Borrador',
+        // Calcular subtotal
+        $subtotal = collect($validated['lineas'])->reduce(function ($carry, $item) {
+            return $carry + ($item['cantidad'] * $item['precio_unit']);
+        }, 0);
+
+        // Descuento global
+        $descuento = $validated['descuento_pct'] ?? 0;
+        $subtotalDescuento = $subtotal - ($subtotal * $descuento / 100);
+
+        // Impuesto global
+        $impuesto = $validated['impuesto_pct'] ?? 0;
+        $total = $subtotalDescuento + ($subtotalDescuento * $impuesto / 100);
+
+        // Crear cotización
+        $quote = Quote::create([
+            'customer_id' => $validated['customer_id'],
+            'folio' => $folio,
+            'estado' => 'Borrador',
+            'moneda' => $validated['moneda'],
+            'impuesto_pct' => $validated['impuesto_pct'],
+            'descuento_pct' => $validated['descuento_pct'],
+            'total'=> $validated['total'] ?? 0,
+            'created_at' => now(), // tu fecha
+        ]);
+
+        foreach ($validated['lineas'] as $linea) {
+            $quote->lineas()->create([
+                'tipo' => $linea['tipo'],
+                'descripcion' => $linea['descripcion'],
+                'cantidad' => $linea['cantidad'],
+                'precio_unit' => $linea['precio_unit'],
+                'total_linea' => $linea['cantidad'] * $linea['precio_unit'],
             ]);
+        }
 
-            foreach ($request->items as $item) {
-                QuoteLine::create([
-                    'quote_id' => $quote->id,
-                    'tipo' => $item['tipo'],
-                    'descripcion' => $item['descripcion'],
-                    'precio_unit' => $item['precio'],
-                    'cantidad' => $item['cantidad'],
-                ]);
-            }
-
-            return redirect()->route('cotizaciones.index')
-                ->with('success', 'Cotización creada correctamente.');
-        });
+        return redirect()->route('cotizaciones.index')
+            ->with('success', 'Cotización creada correctamente.');
     }
 
     // Ver cotización individual
@@ -97,42 +117,85 @@ class CotizacionController extends Controller
     }
 
     // Editar cotización (mostrar formulario)
-    public function edit($id)
+    public function edit(Quote $quote)
     {
-        $cotizacion = Quote::with(['lines', 'customer'])->findOrFail($id);
+        $quote->load('lineas', 'customer'); // trae las relaciones
 
-        return inertia('Cotizaciones/Edit', [
-            'cotizacion' => $cotizacion
+        return Inertia::render('Cotizaciones/Edit', [
+            'customers' => Customer::all(['id','name']),
+            'quote' => [
+                'id' => $quote->id,
+                'customer_id' => $quote->customer_id,
+                'customer_name' => $quote->customer->name ?? '',
+                'moneda' => $quote->moneda,
+                'impuesto_pct' => $quote->impuesto_pct,
+                'descuento_pct' => $quote->descuento_pct,
+                'total' => $quote->total,
+                'updated_at' => $quote->updated_at,
+                'lineas' => $quote->lineas->map(function($l){
+                    return [
+                        'id' => $l->id,
+                        'tipo' => $l->tipo,
+                        'descripcion' => $l->descripcion,
+                        'cantidad' => $l->cantidad,
+                        'precio_unit' => $l->precio_unit,
+                        'total_linea' => $l->total_linea,
+                    ];
+                }),
+            ],
         ]);
     }
 
     // Actualizar cotización (guardar cambios)
     public function update(Request $request, $id)
     {
-
         $validated = $request->validate([
             'customer_id' => 'required|exists:customers,id',
             'fecha' => 'required|date',
-            'estado' => 'required|in:pendiente,aceptada,rechazada',
-            'lines' => 'required|array|min:1',
-            'lines.*.tipo' => 'required|string|in:producto,servicio', // 👈 agregar validación de tipo
-            'lines.*.descripcion' => 'required|string',
-            'lines.*.cantidad' => 'required|numeric|min:1',
-            'lines.*.precio_unit' => 'required|numeric|min:0',
+            'estado' => 'required|in:pendiente,enviada,aceptada,rechazada,vencida',
+            'moneda' => 'required|string',
+            'impuesto_pct' => 'nullable|numeric',
+            'descuento_pct' => 'nullable|numeric',
+            'lineas' => 'required|array|min:1',
+            'lineas.*.tipo' => 'required|string|in:producto,servicio', // 👈 agregar validación de tipo
+            'lineas.*.descripcion' => 'required|string',
+            'lineas.*.cantidad' => 'required|numeric|min:1',
+            'lineas.*.precio_unit' => 'required|numeric|min:0',
         ]);
+
+        // Calcular totales automáticamente
+        $subtotal = collect($validated['lineas'])->sum(function($l){
+            return $l['cantidad'] * $l['precio_unit'];
+        });
+
+        $descuento = $validated['descuento_pct'] ?? 0;
+        $subtotalDescuento = $subtotal - ($subtotal * $descuento / 100);
+
+        $impuesto = $validated['impuesto_pct'] ?? 0;
+        $total = $subtotalDescuento + ($subtotalDescuento * $impuesto / 100);
 
         // Actualizar cotización
-        $cotizacion->update([
-            'customer_id' => $request->customer_id,
-            'fecha' => $request->fecha,
-            'estado' => $request->estado,
-            'total' => $request->total,
+        $quote->update([
+            'customer_id' => $validated['customer_id'],
+            'estado' => $validated['estado'],
+            'moneda' => $validated['moneda'],
+            'impuesto_pct' => $impuesto,
+            'descuento_pct' => $descuento,
+            'total' => $total,
+            'updated_at' => now(),
         ]);
 
-        // Eliminar líneas viejas y guardar nuevas
-        $cotizacion->lines()->delete();
-        foreach ($request->lines as $line) {
-            $cotizacion->lines()->create($line);
+        // Reemplazar líneas
+        $quote->lineas()->delete();
+
+        foreach ($validated['lineas'] as $line) {
+            $quote->lineas()->create([
+                'tipo' => $line['tipo'],
+                'descripcion' => $line['descripcion'],
+                'cantidad' => $line['cantidad'],
+                'precio_unit' => $line['precio_unit'],
+                'total_linea' => $line['cantidad'] * $line['precio_unit'],
+            ]);
         }
 
         // Redirigir con mensaje
@@ -144,7 +207,6 @@ class CotizacionController extends Controller
     public function destroy($id)
     {
         $quote = Quote::findOrFail($id);
-        $quote->lines()->delete();
         $quote->delete();
         return redirect()->route('cotizaciones.index')
             ->with('success', 'Cotización eliminada correctamente.');

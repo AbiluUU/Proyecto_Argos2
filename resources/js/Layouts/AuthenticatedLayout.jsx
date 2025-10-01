@@ -36,6 +36,11 @@ export default function AuthenticatedLayout({ header, children }) {
                                     Clientes
                                 </NavLink>
 
+                                <NavLink href={route('cotizaciones.index')}
+                                    active={route().current('cotizaciones.index')} >
+                                    Cotizaciones
+                                </NavLink>
+
                             </div>
                         </div>
 

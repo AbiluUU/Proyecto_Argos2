@@ -8,11 +8,20 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 class Quote extends Model
 {
     protected $table = 'quotes';
+    protected $primaryKey = 'id'; // default
+    public $incrementing = true;
+    protected $keyType = 'int';
     
     protected $fillable = [
         'customer_id',
         'folio',
         'estado',
+        'moneda',
+        'impuesto_pct',
+        'descuento_pct',
+        'total',
+        'created_at',
+        'updated_at'
     ];
 
     public function items()
@@ -24,9 +33,9 @@ class Quote extends Model
         'condiciones' => 'array',
     ];
 
-    public function lines()
+    public function lineas()
     {
-        return $this->hasMany(QuoteLine::class);
+        return $this->hasMany(QuoteLine::class, 'quote_id');
     }
 
     public function customer()
@@ -35,10 +44,4 @@ class Quote extends Model
     }
     
     protected $appends = ['cliente'];
-
-    public function getClienteAttribute()
-    {
-            // usa el campo real de la BD
-        return $this->attributes['name'] ?? $this->attributes['customer_id'] ?? '';
-    }
 }
